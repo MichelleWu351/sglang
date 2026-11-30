@@ -40,6 +40,10 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
 from sglang.srt.debug_utils.dumper import dumper
+from sglang.srt.disaggregation.layerwise_hooks import (
+    layerwise_finalize_send,
+    layerwise_start_send,
+)
 from sglang.srt.distributed import bootstrap
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.elastic_ep.elastic_ep import (
@@ -2274,9 +2278,26 @@ class ModelRunner:
                 can_run_graph = True
             else:
                 # Eager: decode / extend / idle dispatched inside the runner.
-                ret = self.eager_runner.execute(
-                    forward_batch, pp_proxy_tensors=pp_proxy_tensors
+                # Layerwise PD KV transfer is wired here, once, so no model
+                # file needs to start or finish it; the per-layer publish is
+                # still the RadixAttention hook.
+                layerwise = bool(
+                    forward_batch.disagg_kv_senders
+                    and forward_batch.forward_mode.is_extend()
+                    and not forward_batch.can_run_tbo
+                    and not self.is_draft_worker
                 )
+                if layerwise:
+                    layerwise_start_send(
+                        self.layer_info.end_layer - self.layer_info.start_layer
+                    )
+                try:
+                    ret = self.eager_runner.execute(
+                        forward_batch, pp_proxy_tensors=pp_proxy_tensors
+                    )
+                finally:
+                    if layerwise:
+                        layerwise_finalize_send()
 
             if (
                 forward_batch.global_num_tokens_cpu is not None

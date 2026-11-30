@@ -1604,6 +1604,64 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             for layer_id in range(layers_current_pp_stage)
         ]
 
+    def build_layerwise_layer_entries(
+        self,
+        start_layer: int,
+        end_layer: int,
+        decode_kv_args: "KVArgsRegisterInfo",
+    ) -> Optional[Dict[int, List[Tuple[int, int, int]]]]:
+        """Map layer id -> [(src_ptr, dst_ptr, item_len)] for a layerwise send.
+
+        Reuses the bulk send's entry pairing, so plain MHA (K entries then V
+        entries) and MLA (one flat entry per layer) share one layerwise path.
+        Returns None when the layout cannot be grouped by layer, and the caller
+        falls back to the bulk send.
+        """
+        if get_memory().enable_unified_memory:
+            return None
+        layers_params = self._generic_entry_pairs(
+            num_src_entries=len(self.kv_args.kv_data_ptrs),
+            num_dst_entries=len(decode_kv_args.dst_kv_ptrs),
+            item_lens=self.kv_args.kv_item_lens,
+            dst_item_lens=decode_kv_args.dst_kv_item_lens,
+            state_type=None,
+            force_flat=False,
+            src_layer_ids=self.kv_args.kv_layer_ids,
+            dst_layer_ids=decode_kv_args.dst_kv_layer_ids,
+        )
+        if layers_params is None:
+            return None
+        src_ptrs = self.kv_args.kv_data_ptrs
+        dst_ptrs = decode_kv_args.dst_kv_ptrs
+        src_layer_ids = self.kv_args.kv_layer_ids
+        num_layers = end_layer - start_layer
+        by_layer: Dict[int, List[Tuple[int, int, int]]] = {}
+        if src_layer_ids and len(src_layer_ids) == len(src_ptrs):
+            for src_entry, dst_entry, item_len in layers_params:
+                layer = src_layer_ids[src_entry]
+                if start_layer <= layer < end_layer:
+                    by_layer.setdefault(layer, []).append(
+                        (src_ptrs[src_entry], dst_ptrs[dst_entry], item_len)
+                    )
+        elif len(layers_params) == num_layers:
+            # MLA: one flat entry per layer, ordered by layer.
+            for offset, (src_entry, dst_entry, item_len) in enumerate(layers_params):
+                by_layer[start_layer + offset] = [
+                    (src_ptrs[src_entry], dst_ptrs[dst_entry], item_len)
+                ]
+        elif len(layers_params) == 2 * num_layers:
+            # Plain MHA: all K entries, then all V entries.
+            for offset in range(num_layers):
+                k_entry = layers_params[offset]
+                v_entry = layers_params[num_layers + offset]
+                by_layer[start_layer + offset] = [
+                    (src_ptrs[k_entry[0]], dst_ptrs[k_entry[1]], k_entry[2]),
+                    (src_ptrs[v_entry[0]], dst_ptrs[v_entry[1]], v_entry[2]),
+                ]
+        else:
+            return None
+        return by_layer
+
     def _validate_envelope_kv_layout(
         self,
         dst_kv_ptrs: list[int],

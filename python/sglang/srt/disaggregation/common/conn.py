@@ -2585,6 +2585,7 @@ class CommonKVSender(BaseKVSender):
         self._layerwise_prefill_kv_indices: Optional[npt.NDArray[np.int32]] = None
         self._layerwise_dst_kv_indices: Optional[npt.NDArray[np.int32]] = None
         self._layer_layout_cache: Optional[Tuple[List, List]] = None
+        self._layer_entry_cache: Dict[str, Dict[int, List[Tuple[int, int, int]]]] = {}
         self._pending_layerwise_layers: List[int] = []
         self._layerwise_dispatched_count = 0
         self._layerwise_send_waited = True
@@ -2715,8 +2716,13 @@ class CommonKVSender(BaseKVSender):
         """Prepare the manager's transfer stream for the upcoming forward."""
         if not self._layerwise_enabled:
             return
+        if not hasattr(self.kv_mgr, "build_layerwise_layer_entries"):
+            # This backend has no layerwise entry pairing; keep the bulk send.
+            self._layerwise_enabled = False
+            return
         self._layerwise_num_layers = num_layers
         self._layer_layout_cache = None
+        self._layer_entry_cache = {}
         self._pending_layerwise_layers = []
         self._layerwise_dispatched_count = 0
         self._layerwise_send_waited = False
@@ -2772,40 +2778,54 @@ class CommonKVSender(BaseKVSender):
         room_infos: dict,
         compute_event: Optional[object],
     ) -> None:
-        """Build and submit one layer's RDMA write on the transfer stream."""
+        """Build and submit one layer's RDMA write on the transfer stream.
+
+        The manager maps each layer to its source/destination entries with the
+        same pairing the bulk send uses, so plain MHA (K and V entries per
+        layer) and MLA (one flat entry per layer) share this path.
+        """
         if self._layer_layout_cache is None:
             self._layer_layout_cache = group_concurrent_contiguous(
                 self._layerwise_prefill_kv_indices,
                 self._layerwise_dst_kv_indices,
             )
+        first_layer = mgr.kv_args.prefill_start_layer
+        end_layer = getattr(mgr.kv_args, "prefill_end_layer", None) or (
+            first_layer + self._layerwise_num_layers
+        )
         for tinfo in list(room_infos.values()):
             if tinfo.is_dummy:
                 continue
-            decode_kv_args = mgr.decode_kv_args_table.get(tinfo.mooncake_session_id)
+            session_id = tinfo.mooncake_session_id
+            decode_kv_args = mgr.decode_kv_args_table.get(session_id)
             if decode_kv_args is None:
                 continue
-            if mgr.pp_size > 1:
-                rel_layer = layer_id - mgr.kv_args.prefill_start_layer
-                src_kv_ptrs, sliced_dst_kv_ptrs, _ = mgr.get_mla_kv_ptrs_with_pp(
-                    mgr.kv_args.kv_data_ptrs, decode_kv_args.dst_kv_ptrs
+            entry_map = self._layer_entry_cache.get(session_id)
+            if entry_map is None:
+                entry_map = mgr.build_layerwise_layer_entries(
+                    first_layer, end_layer, decode_kv_args
                 )
-                src_ptr = src_kv_ptrs[rel_layer]
-                dst_ptr = sliced_dst_kv_ptrs[rel_layer]
-                item_len = mgr.kv_args.kv_item_lens[rel_layer]
-            else:
-                src_ptr = mgr.kv_args.kv_data_ptrs[layer_id]
-                dst_ptr = decode_kv_args.dst_kv_ptrs[layer_id]
-                item_len = mgr.kv_args.kv_item_lens[layer_id]
-            blocks = mgr.build_layer_transfer_blocks(
-                layer_id,
-                src_ptr,
-                dst_ptr,
-                item_len,
-                precomputed_layout=self._layer_layout_cache,
-            )
-            mgr.submit_layerwise_transfer(
-                tinfo.mooncake_session_id, blocks, compute_event
-            )
+                if entry_map is None:
+                    # Unsupported layout: disable layerwise and let the bulk
+                    # send transfer every layer instead.
+                    self._layerwise_enabled = False
+                    return
+                self._layer_entry_cache[session_id] = entry_map
+            entries = entry_map.get(layer_id)
+            if not entries:
+                continue
+            blocks: List[Tuple[int, int, int]] = []
+            for src_ptr, dst_ptr, item_len in entries:
+                blocks.extend(
+                    mgr.build_layer_transfer_blocks(
+                        layer_id,
+                        src_ptr,
+                        dst_ptr,
+                        item_len,
+                        precomputed_layout=self._layer_layout_cache,
+                    )
+                )
+            mgr.submit_layerwise_transfer(session_id, blocks, compute_event)
 
     def wait_compute_on_transfer(self) -> None:
         """Make the compute stream wait for all queued transfer-stream work.

@@ -30,6 +30,7 @@ from sglang.srt.layers.attention.graph_utils import (
     attention_query_tokens,
     padded_extend_real_tokens,
 )
+from sglang.srt.disaggregation.layerwise_hooks import layerwise_save_kv_layer
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
 )
@@ -129,6 +130,30 @@ class RadixAttention(nn.Module):
         return self.layer_id if self._graph_layer_id is None else self._graph_layer_id
 
     def forward(
+        self,
+        q,
+        k,
+        v,
+        forward_batch: ForwardBatch,
+        save_kv_cache: bool = True,
+        key_value_num_tokens: Optional[int] = None,
+        **kwargs,
+    ):
+        try:
+            return self._forward_impl(
+                q,
+                k,
+                v,
+                forward_batch,
+                save_kv_cache,
+                key_value_num_tokens,
+                **kwargs,
+            )
+        finally:
+            if save_kv_cache and self.attn_type != AttentionType.ENCODER_ONLY:
+                layerwise_save_kv_layer(self.layer_id)
+
+    def _forward_impl(
         self,
         q,
         k,

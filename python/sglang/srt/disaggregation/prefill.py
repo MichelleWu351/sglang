@@ -2295,6 +2295,9 @@ class SchedulerDisaggregationPrefillMixin:
             )
             num_chunk_pages = len(kv_to_page_indices(chunk_kv_indices, page_size))
             sender.curr_idx += num_chunk_pages
+            # The per-layer path sends no indices through send(), so account
+            # for the KV bytes here.  State/aux are still counted by send().
+            sender.record_layerwise_kv_pages(num_chunk_pages)
             sender.send(
                 np.empty(0, dtype=np.int32),
                 state_indices if last_chunk else None,

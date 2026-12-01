@@ -47,9 +47,11 @@ from sglang.srt.disaggregation.common.utils import (
     bind_thread_to_device,
     build_dcp_token_transfer_plan,
     group_concurrent_contiguous,
+    group_units,
     pack_int_lists,
     run_on_device,
     unpack_int_lists,
+    uses_flat_entry_layout as _uses_flat_entry_layout,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.buffers import (
@@ -58,7 +60,6 @@ from sglang.srt.disaggregation.mooncake.buffers import (
     BufferKind,
     MooncakeBufferKey,
     copy_ranges,
-    group_units,
 )
 from sglang.srt.disaggregation.mooncake.transport import (
     MooncakeRemoteBuffers,
@@ -345,27 +346,6 @@ def _dcp_draft_slice_copies(
         ranges[:, 2] = s.copy_bytes
         copies.append(Copy(src=src_keys[s.entry], dst=dst_keys[s.entry], ranges=ranges))
     return copies
-
-
-def _uses_flat_entry_layout(
-    *,
-    mla_backend: bool,
-    force_flat: bool,
-    has_layer_ids: bool,
-    state_type: Optional[StateType],
-    num_src_entries: int,
-    num_dst_entries: int,
-) -> bool:
-    """One region per transfer entry, as opposed to plain MHA's K-then-V split.
-
-    Shared by the transfer and the registration-time stride check so both
-    judge the same entries. Unified SWA publishes one page-envelope region
-    even on an MHA backend.
-    """
-    is_single_region_swa = (
-        state_type == StateType.SWA and num_src_entries == 1 and num_dst_entries == 1
-    )
-    return mla_backend or force_flat or has_layer_ids or is_single_region_swa
 
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
@@ -1351,6 +1331,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_device_entries: Optional[Set[int]] = None,
         dst_item_lens: list[int] | None = None,
         bootstrap_room: Optional[int] = None,
+        layer_ids: Optional[Tuple[int, ...]] = None,
         *,
         src_keys: Sequence[MooncakeBufferKey],
         dst_keys: Sequence[MooncakeBufferKey],
@@ -1415,6 +1396,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         if layers_params is None:
             return -1
+        if layer_ids is not None:
+            layers_params = self._filter_layer_params(
+                layers_params, layer_ids, src_layer_ids, len(src_keys)
+            )
+            if not layers_params:
+                return 0
 
         kv_units = group_units(prefill_kv_blocks, dst_kv_blocks)
         device_kv_units = (
@@ -1517,150 +1504,36 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     return ret
             return 0
 
-    def _generic_entry_pairs(
-        self,
-        *,
-        num_src_entries: int,
-        num_dst_entries: int,
-        item_lens: list[int],
-        dst_item_lens: list[int] | None,
-        state_type: Optional[StateType],
-        force_flat: bool,
-        src_layer_ids: Optional[List[int]],
-        dst_layer_ids: Optional[List[int]],
-    ) -> Optional[List[Tuple[int, int, int]]]:
-        """(src entry, dst entry, item_len) to copy, or None on a layout error."""
-        src_entries = list(range(num_src_entries))
-        dst_entries = list(range(num_dst_entries))
-        # Decode pp size should be equal to prefill pp size or 1
-        has_layer_ids = bool(src_layer_ids or dst_layer_ids)
-        if _uses_flat_entry_layout(
-            mla_backend=self.is_mla_backend or self.is_hybrid_mla_backend,
-            force_flat=force_flat,
-            has_layer_ids=has_layer_ids,
-            state_type=state_type,
-            num_src_entries=num_src_entries,
-            num_dst_entries=num_dst_entries,
-        ):
-            # Layer IDs map PP-local buffers to global decode entries.
-            # Registrations without them retain the existing PP mapping.
-            if has_layer_ids:
-                pairs = build_transfer_entry_pairs(
-                    src_layer_ids,
-                    dst_layer_ids,
-                    num_src_entries,
-                    num_dst_entries,
-                    allow_positional_fallback=self.pp_size == 1,
-                )
-                # An entry elided on either side moves no bytes and has no
-                # registered buffer to write into.
-                return [
-                    (i, j, item_lens[i])
-                    for i, j in pairs
-                    if not is_elided_entry(
-                        item_lens[i],
-                        dst_item_lens,
-                        j,
-                        allow_dst_elision=state_type == StateType.DSA,
-                    )
-                ]
-            src_layers, dst_layers, layers_current_pp_stage = (
-                self.get_mla_kv_ptrs_with_pp(src_entries, dst_entries, state_type)
-            )
-            mapped_dst_lens = None
-            if dst_item_lens is not None:
-                _, mapped_dst_lens, _ = self.get_mla_kv_ptrs_with_pp(
-                    item_lens, dst_item_lens, state_type
-                )
-            return [
-                (src_layers[layer_id], dst_layers[layer_id], item_lens[layer_id])
-                for layer_id in range(layers_current_pp_stage)
-                if not is_elided_entry(
-                    item_lens[layer_id],
-                    mapped_dst_lens,
-                    layer_id,
-                    allow_dst_elision=state_type == StateType.DSA,
-                )
-            ]
-        src_k, src_v, dst_k, dst_v, layers_current_pp_stage = (
-            self.get_mha_kv_ptrs_with_pp(src_entries, dst_entries)
-        )
-        # item_lens stores all K layers followed by all V layers.
-        if layers_current_pp_stage > len(dst_k):
-            logger.error(
-                "Prefill transfer kvcache error, layers_current_pp_stage is out of range: "
-                f"layers_current_pp_stage={layers_current_pp_stage}, len(dst_k_ptrs)={len(dst_k)}"
-            )
-            return None
-        return [
-            (src_k[layer_id], dst_k[layer_id], item_lens[layer_id])
-            for layer_id in range(layers_current_pp_stage)
-        ] + [
-            (
-                src_v[layer_id],
-                dst_v[layer_id],
-                item_lens[layers_current_pp_stage + layer_id],
-            )
-            for layer_id in range(layers_current_pp_stage)
-        ]
+    def _generic_entry_pairs(self, **kwargs) -> Optional[List[Tuple[int, int, int]]]:
+        return self.generic_entry_pairs(**kwargs)
 
-    def build_layerwise_layer_entries(
-        self,
-        start_layer: int,
-        end_layer: int,
-        decode_kv_args: "KVArgsRegisterInfo",
-    ) -> Optional[Dict[int, List[Tuple[int, int, int]]]]:
-        """Map layer id -> [(src_ptr, dst_ptr, item_len)] for a layerwise send.
+    # ------------------------------------------------------------------
+    # Layerwise transfer hooks
+    # ------------------------------------------------------------------
 
-        Reuses the bulk send's entry pairing, so plain MHA (K entries then V
-        entries) and MLA (one flat entry per layer) share one layerwise path.
-        Returns None when the layout cannot be grouped by layer, and the caller
-        falls back to the bulk send.
-        """
-        if get_memory().enable_unified_memory:
-            return None
-        layers_params = self._generic_entry_pairs(
-            num_src_entries=len(self.kv_args.kv_data_ptrs),
-            num_dst_entries=len(decode_kv_args.dst_kv_ptrs),
-            item_lens=self.kv_args.kv_item_lens,
-            dst_item_lens=decode_kv_args.dst_kv_item_lens,
-            state_type=None,
-            force_flat=False,
-            src_layer_ids=self.kv_args.kv_layer_ids,
-            dst_layer_ids=decode_kv_args.dst_kv_layer_ids,
+    # The framework transfer worker synchronizes each chunk's compute event and
+    # then runs the blocking write, so per-layer chunks overlap with compute.
+    @property
+    def supports_layerwise(self) -> bool:
+        return (
+            not self.enable_staging
+            and not get_memory().enable_unified_memory
+            and self.kv_shard_size <= 1
+            and self.dcp_size == 1
+            and get_parallel().attn_cp_size == 1
         )
-        if layers_params is None:
-            return None
-        src_ptrs = self.kv_args.kv_data_ptrs
-        dst_ptrs = decode_kv_args.dst_kv_ptrs
-        src_layer_ids = self.kv_args.kv_layer_ids
-        num_layers = end_layer - start_layer
-        by_layer: Dict[int, List[Tuple[int, int, int]]] = {}
-        if src_layer_ids and len(src_layer_ids) == len(src_ptrs):
-            for src_entry, dst_entry, item_len in layers_params:
-                layer = src_layer_ids[src_entry]
-                if start_layer <= layer < end_layer:
-                    by_layer.setdefault(layer, []).append(
-                        (src_ptrs[src_entry], dst_ptrs[dst_entry], item_len)
-                    )
-        elif len(layers_params) == num_layers:
-            # MLA: one flat entry per layer, ordered by layer.
-            for offset, (src_entry, dst_entry, item_len) in enumerate(layers_params):
-                by_layer[start_layer + offset] = [
-                    (src_ptrs[src_entry], dst_ptrs[dst_entry], item_len)
-                ]
-        elif len(layers_params) == 2 * num_layers:
-            # Plain MHA: all K entries, then all V entries.
-            for offset in range(num_layers):
-                k_entry = layers_params[offset]
-                v_entry = layers_params[num_layers + offset]
-                by_layer[start_layer + offset] = [
-                    (src_ptrs[k_entry[0]], dst_ptrs[k_entry[1]], k_entry[2]),
-                    (src_ptrs[v_entry[0]], dst_ptrs[v_entry[1]], v_entry[2]),
-                ]
-        else:
-            return None
-        return by_layer
+
+    def layerwise_peer_ok(self, tinfo) -> bool:
+        info = self.decode_kv_args_table.get(tinfo.mooncake_session_id)
+        return (
+            info is not None
+            and not info.requires_dcp_relayout
+            and (
+                self.is_mla_backend
+                or self.is_hybrid_mla_backend
+                or self.attn_tp_size == info.dst_attn_tp_size
+            )
+        )
 
     def _validate_envelope_kv_layout(
         self,
@@ -1739,6 +1612,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_kv_item_len: Optional[int] = None,
         dst_attn_tp_size: Optional[int] = None,
         dst_num_draft_entries: Optional[int] = None,
+        layer_ids: Optional[Tuple[int, ...]] = None,
     ):
         self._validate_envelope_kv_layout(
             dst_kv_ptrs, dst_kv_item_len, dst_attn_tp_size
@@ -1782,6 +1656,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_layer_ids=dst_layer_ids,
             dst_device_data_indices=dst_device_kv_indices,
             dst_device_entries=dst_device_entries,
+            layer_ids=layer_ids,
             src_keys=self._local_keys.kv,
             dst_keys=self._peers[mooncake_session_id].keys.kv,
         )
@@ -3619,6 +3494,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 dst_kv_item_len=target_rank_registration_info.dst_kv_item_len,
                                 dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
                                 dst_num_draft_entries=target_rank_registration_info.num_draft_entries,
+                                layer_ids=kv_chunk.layer_ids,
                             )
                         elif self.kv_args.main_kv_page_row:
                             ret = self.send_kvcache_page_row_slice(
@@ -4064,6 +3940,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         *,
         wait_event: Optional[object] = None,
         indices_event: Optional[object] = None,
+        layer_ids: Optional[Tuple[int, ...]] = None,
         trace_ctx: Optional[Union[TraceReqContext, TraceNullContext]] = None,
     ):
         assert self.disaggregation_mode == DisaggregationMode.PREFILL
@@ -4106,6 +3983,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 trace_ctx=trace_ctx,
                 wait_event=wait_event,
                 indices_event=indices_event,
+                layer_ids=layer_ids,
                 send_record=self.send_record(bootstrap_room),
             )
         )

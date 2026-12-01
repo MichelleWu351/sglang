@@ -2532,6 +2532,11 @@ def _prepare_layerwise_indices(ret: "ForwardBatch", batch, model_runner) -> None
         sender = getattr(req, "disagg_kv_sender", None)
         if sender is None or not getattr(sender, "is_layerwise_enabled", False):
             continue
+        if req.pending_bootstrap:
+            # The prefix length and destination pages are only known after
+            # bootstrap; the post-forward bulk send covers this forward.
+            sender.clear_layerwise_indices()
+            continue
         # Use the current chunk's extend_range, not the full request length.
         # For chunked prefill, req_to_token only has valid KV indices within
         # extend_range; reading beyond it yields uninitialized slots that
@@ -2542,33 +2547,18 @@ def _prepare_layerwise_indices(ret: "ForwardBatch", batch, model_runner) -> None
             end = min(extend_range.end, len(req.origin_input_ids))
         else:
             start = getattr(req, "start_send_idx", 0)
-            end = len(req.origin_input_ids)
+            end = min(req.extend_end, len(req.origin_input_ids))
         if end <= start:
+            sender.clear_layerwise_indices()
             continue
         kv_indices = req_to_token_pool.req_to_token[req.kv.req_pool_idx, start:end]
         kv_indices = allocator.translate_kv_indices_for_transfer(kv_indices)
         prefill_page_indices = kv_to_page_indices(kv_indices, page_size)
-        # dst_kv_indices is positionally indexed in PAGE units across the
-        # WHOLE request (see CommonKVSender.send's index_slice and
-        # mooncake's req.dst_kv_indices[index_slice]).  For chunked prefill
-        # we must slice it to the current chunk's page range so src/dst
-        # lengths stay aligned for group_concurrent_contiguous.
-        page_offset = start // page_size
-        dst_page_indices = prefill_page_indices  # fallback (same length)
-        kv_mgr = getattr(sender, "kv_mgr", None)
-        room = getattr(sender, "bootstrap_room", None)
-        if kv_mgr is not None and room is not None:
-            transfer_infos = getattr(kv_mgr, "transfer_infos", {})
-            if room in transfer_infos:
-                for tinfo in transfer_infos[room].values():
-                    if not tinfo.is_dummy and tinfo.dst_kv_indices is not None:
-                        full_dst = tinfo.dst_kv_indices
-                        page_end = page_offset + len(prefill_page_indices)
-                        dst_page_indices = full_dst[page_offset:page_end]
-                        break
-        # Guard against any residual length mismatch (e.g. dst pre-alloc
-        # shorter than the chunk).  Mirrors the workaround in
-        # mooncake/conn.py send path.
-        if len(dst_page_indices) < len(prefill_page_indices):
-            prefill_page_indices = prefill_page_indices[: len(dst_page_indices)]
-        sender.set_layerwise_indices(prefill_page_indices, dst_page_indices)
+        # dst_kv_indices is suffix-relative: decode sends only the pages past
+        # the prefix it already holds, and CommonKVSender.send indexes it from
+        # 0.  Convert the absolute token start to that same page offset.
+        page_offset = (start - req.disagg_decode_prefix_len) // page_size
+        page_end = page_offset + len(prefill_page_indices)
+        sender.set_layerwise_indices(
+            prefill_page_indices, slice(page_offset, page_end)
+        )

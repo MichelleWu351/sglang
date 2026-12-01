@@ -253,6 +253,7 @@ class AscendKVManager(MooncakeKVManager):
         dst_kv_item_len: Optional[int] = None,
         dst_attn_tp_size: Optional[int] = None,
         dst_num_draft_entries: Optional[int] = None,
+        layer_ids: Optional[Tuple[int, ...]] = None,
     ):
         if dst_device_kv_indices is not None:
             raise NotImplementedError(
@@ -276,6 +277,7 @@ class AscendKVManager(MooncakeKVManager):
                 executor=executor,
                 src_layer_ids=self.kv_args.kv_layer_ids,
                 dst_layer_ids=dst_layer_ids,
+                layer_ids=layer_ids,
                 src_keys=self._local_keys.kv,
                 dst_keys=self._peers[mooncake_session_id].keys.kv,
             )
@@ -335,6 +337,13 @@ class AscendKVManager(MooncakeKVManager):
                 (layer_id, layer_id, self.kv_args.kv_item_lens[layer_id])
                 for layer_id in src_entries
             ]
+
+        if layer_ids is not None:
+            layers_params = self._filter_layer_params(
+                layers_params, layer_ids, self.kv_args.kv_layer_ids, len(src_entries)
+            )
+            if not layers_params:
+                return 0
 
         kv_units = group_units(prefill_kv_blocks, dst_kv_blocks)
         local_kv_keys = self._local_keys.kv

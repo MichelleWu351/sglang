@@ -8,6 +8,7 @@ from typing import List, Optional, Tuple, Union
 import numpy as np
 import numpy.typing as npt
 
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.observability.trace import (
     TraceNullContext,
     TraceReqContext,
@@ -38,6 +39,8 @@ class TransferKVChunk:
     # The room's send record this chunk was counted in when queued (a
     # `SendRecord`); the worker reports the chunk finished to it only.
     send_record: Optional[object] = None
+    # When set, transfer only these global layers' KV entries.
+    layer_ids: Optional[Tuple[int, ...]] = None
 
 
 def bind_thread_to_device(gpu_id: int) -> None:
@@ -227,3 +230,39 @@ def build_dcp_token_transfer_plan(
         )
     draft_src, draft_dst = rows(draft_offsets, virtual_page_size, draft_local)
     return DCPTokenTransferPlan(target_src, target_dst, draft_src, draft_dst)
+
+
+def group_units(
+    src_groups: List[npt.NDArray[np.int32]],
+    dst_groups: List[npt.NDArray[np.int32]],
+) -> npt.NDArray[np.uint64]:
+    """Return (first src slot, first dst slot, slot count) for each paired group.
+
+    Multiplying by an entry's item length gives Copy ranges, allowing entries
+    to share one traversal of the contiguous groups.
+    """
+    return np.array(
+        [(src[0], dst[0], len(src)) for src, dst in zip(src_groups, dst_groups)],
+        dtype=np.uint64,
+    ).reshape(-1, 3)
+
+
+def uses_flat_entry_layout(
+    *,
+    mla_backend: bool,
+    force_flat: bool,
+    has_layer_ids: bool,
+    state_type: Optional[StateType],
+    num_src_entries: int,
+    num_dst_entries: int,
+) -> bool:
+    """One region per transfer entry, as opposed to plain MHA's K-then-V split.
+
+    Shared by the transfer and the registration-time stride check so both
+    judge the same entries. Unified SWA publishes one page-envelope region
+    even on an MHA backend.
+    """
+    is_single_region_swa = (
+        state_type == StateType.SWA and num_src_entries == 1 and num_dst_entries == 1
+    )
+    return mla_backend or force_flat or has_layer_ids or is_single_region_swa

@@ -47,15 +47,17 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
+    build_transfer_entry_pairs,
     check_stage_state_wires,
     check_state_wire,
     filter_kv_indices_for_cp_rank,
     filter_kv_indices_for_shard_rank,
     get_dsv41_spec_layout,
     get_spec_kv_layout,
+    is_elided_entry,
     state_wire,
 )
-from sglang.srt.disaggregation.common.utils import group_concurrent_contiguous
+from sglang.srt.disaggregation.common.utils import uses_flat_entry_layout
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.page_interleave import get_kv_shard_group
 from sglang.srt.observability.trace import TraceNullContext, TraceReqContext
@@ -77,8 +79,6 @@ from sglang.srt.utils.network import (
     get_local_ip_auto,
     get_zmq_socket_on_host,
 )
-from sglang.srt.utils.device import create_device_stream, device_stream_context
-
 logger = logging.getLogger(__name__)
 
 ABORT_TAG = b"ABORT"
@@ -579,105 +579,145 @@ class CommonKVManager(BaseKVManager):
     # Layerwise KV transfer (device-agnostic)
     # ------------------------------------------------------------------
 
-    def init_layerwise(self) -> None:
-        """Lazily create the dedicated transfer stream.  Called once on
-        the first layerwise forward; idempotent."""
-        if getattr(self, "_layerwise_initialized", False):
-            return
-        from sglang.srt.platforms import current_platform
-        device = torch.device(current_platform.device_type, self.kv_args.gpu_id)
-        self._transfer_stream = create_device_stream(device)
-        self._layerwise_device = device
-        self._layerwise_initialized = True
-        logger.info(
-            "Layerwise PD KV transfer enabled (stream overlap) "
-            "on %s (pp_size=%d, is_mla=%s).",
-            device,
-            self.pp_size,
-            self.is_mla_backend,
-        )
+    # A backend opts in when its ``add_transfer_request`` path honours
+    # ``layer_ids`` (Mooncake and Ascend do).  Everything else keeps the bulk
+    # send, which always transfers every layer.
+    supports_layerwise: bool = False
 
-    def build_layer_transfer_blocks(
+    def layerwise_peer_ok(self, tinfo) -> bool:
+        """Whether this decode peer takes the ``layer_ids`` send path.
+
+        A peer that would need a different send (DCP relayout, TP mismatch)
+        cannot filter by layer, so the sender falls back to the bulk send.
+        """
+        return True
+
+    def _filter_layer_params(
         self,
-        layer_id: int,
-        src_ptr: int,
-        dst_kv_ptrs_for_layer: int,
-        item_len: int,
-        precomputed_layout: Optional[Tuple[List, List]] = None,
+        layers_params: List[Tuple[int, int, int]],
+        layer_ids: Tuple[int, ...],
+        src_layer_ids: Optional[List[int]],
+        num_src_entries: int,
     ) -> List[Tuple[int, int, int]]:
-        """Build the ``(src_addr, dst_addr, length)`` tuples for a single
-        layer, mirroring ``set_transfer_blocks`` inside ``send_kvcache``.
+        """Keep only the entries of ``layer_ids`` from a bulk send's pairing.
 
-        ``precomputed_layout`` is the result of a prior
-        ``group_concurrent_contiguous`` call for the same page indices.
-        When provided, the NumPy diff/split work is skipped — the layout
-        is identical for every layer in one forward."""
-        if precomputed_layout is not None:
-            prefill_kv_blocks, dst_kv_blocks = precomputed_layout
-        else:
-            raise RuntimeError(
-                "build_layer_transfer_blocks requires precomputed_layout "
-                "(the sender caches group_concurrent_contiguous per-forward)"
-            )
-        transfer_blocks: List[Tuple[int, int, int]] = []
-        for prefill_index, decode_index in zip(prefill_kv_blocks, dst_kv_blocks):
-            src_addr = src_ptr + int(prefill_index[0]) * item_len
-            dst_addr = dst_kv_ptrs_for_layer + int(decode_index[0]) * item_len
-            length = item_len * len(prefill_index)
-            transfer_blocks.append((src_addr, dst_addr, length))
-        return transfer_blocks
+        ``layers_params`` is what the bulk send would copy.  A registration
+        that reports one global layer id per entry (the usual case, including
+        Ascend's buffer groups) filters by that id; otherwise the layout is one
+        flat entry per layer (MLA) or K entries followed by V entries (MHA).
+        """
+        wanted = set(layer_ids)
+        if src_layer_ids and len(src_layer_ids) == num_src_entries:
+            return [
+                params
+                for params in layers_params
+                if src_layer_ids[params[0]] in wanted
+            ]
+        start = self.kv_args.prefill_start_layer
+        end = self.kv_args.prefill_end_layer
+        flat = self.is_mla_backend or self.is_hybrid_mla_backend
+        num_layers = (
+            end - start
+            if end is not None
+            else (len(layers_params) if flat else len(layers_params) // 2)
+        )
+        offsets = [
+            layer_id - start
+            for layer_id in layer_ids
+            if start <= layer_id < start + num_layers
+        ]
+        if flat:
+            return [layers_params[i] for i in offsets]
+        return [layers_params[i] for i in offsets] + [
+            layers_params[num_layers + i] for i in offsets
+        ]
 
-    def submit_layerwise_transfer(
+    def generic_entry_pairs(
         self,
-        session_id: str,
-        transfer_blocks: List[Tuple[int, int, int]],
-        compute_event: Optional[object],
-    ) -> None:
-        """Submit one layer's RDMA write on the transfer stream.
-
-        ``compute_event`` is recorded on the compute stream right after the
-        layer's attention op.  ``stream.wait_event`` inserts a *non-blocking*
-        dependency: the transfer stream will not execute the RDMA until the
-        compute stream has reached that event, but the calling (compute)
-        thread is **not** blocked — it returns immediately and can continue
-        submitting the next layer's compute kernels.
-        """
-        stream = self._transfer_stream
-        if compute_event is not None:
-            stream.wait_event(compute_event)
-        with device_stream_context(stream):
-            self._transfer_data(session_id, transfer_blocks)
-
-    def wait_compute_on_transfer(self) -> None:
-        """Make the compute stream wait for all queued transfer-stream work.
-
-        Inserts a non-blocking dependency: the compute stream will not
-        execute subsequent kernels until the transfer stream has drained.
-        Called before EP combine communication to avoid RDMA / network
-        resource contention.
-        """
-        if hasattr(self, "_transfer_stream"):
-            dev_mod = torch.get_device_module(self._layerwise_device)
-            dev_mod.current_stream().wait_stream(self._transfer_stream)
-
-    def finish_layerwise(self) -> None:
-        """Record completion event on the transfer stream (non-blocking).
-
-        Called right after the model forward loop ends.  Records an event on
-        the transfer stream so the actual CPU-side wait can be deferred to
-        :meth:`wait_layerwise_done`.
-        """
-        if hasattr(self, "_transfer_stream"):
-            if not hasattr(self, "_layerwise_done_event"):
-                dev_mod = torch.get_device_module(self._layerwise_device)
-                self._layerwise_done_event = dev_mod.Event()
-            self._layerwise_done_event.record(self._transfer_stream)
-
-    def wait_layerwise_done(self) -> None:
-        """Block the CPU until all transfer-stream RDMA writes have completed."""
-        event = getattr(self, "_layerwise_done_event", None)
-        if event is not None:
-            event.synchronize()
+        *,
+        num_src_entries: int,
+        num_dst_entries: int,
+        item_lens: list[int],
+        dst_item_lens: list[int] | None,
+        state_type: Optional[StateType],
+        force_flat: bool,
+        src_layer_ids: Optional[List[int]],
+        dst_layer_ids: Optional[List[int]],
+    ) -> Optional[List[Tuple[int, int, int]]]:
+        """(src entry, dst entry, item_len) to copy, or None on a layout error."""
+        src_entries = list(range(num_src_entries))
+        dst_entries = list(range(num_dst_entries))
+        # Decode pp size should be equal to prefill pp size or 1
+        has_layer_ids = bool(src_layer_ids or dst_layer_ids)
+        if uses_flat_entry_layout(
+            mla_backend=self.is_mla_backend or self.is_hybrid_mla_backend,
+            force_flat=force_flat,
+            has_layer_ids=has_layer_ids,
+            state_type=state_type,
+            num_src_entries=num_src_entries,
+            num_dst_entries=num_dst_entries,
+        ):
+            # Layer IDs map PP-local buffers to global decode entries.
+            # Registrations without them retain the existing PP mapping.
+            if has_layer_ids:
+                pairs = build_transfer_entry_pairs(
+                    src_layer_ids,
+                    dst_layer_ids,
+                    num_src_entries,
+                    num_dst_entries,
+                    allow_positional_fallback=self.pp_size == 1,
+                )
+                # An entry elided on either side moves no bytes and has no
+                # registered buffer to write into.
+                return [
+                    (i, j, item_lens[i])
+                    for i, j in pairs
+                    if not is_elided_entry(
+                        item_lens[i],
+                        dst_item_lens,
+                        j,
+                        allow_dst_elision=state_type == StateType.DSA,
+                    )
+                ]
+            src_layers, dst_layers, layers_current_pp_stage = (
+                self.get_mla_kv_ptrs_with_pp(src_entries, dst_entries, state_type)
+            )
+            mapped_dst_lens = None
+            if dst_item_lens is not None:
+                _, mapped_dst_lens, _ = self.get_mla_kv_ptrs_with_pp(
+                    item_lens, dst_item_lens, state_type
+                )
+            return [
+                (src_layers[layer_id], dst_layers[layer_id], item_lens[layer_id])
+                for layer_id in range(layers_current_pp_stage)
+                if not is_elided_entry(
+                    item_lens[layer_id],
+                    mapped_dst_lens,
+                    layer_id,
+                    allow_dst_elision=state_type == StateType.DSA,
+                )
+            ]
+        src_k, src_v, dst_k, dst_v, layers_current_pp_stage = (
+            self.get_mha_kv_ptrs_with_pp(src_entries, dst_entries)
+        )
+        # item_lens stores all K layers followed by all V layers.
+        if layers_current_pp_stage > len(dst_k):
+            logger.error(
+                "Prefill transfer kvcache error, layers_current_pp_stage is out of range: "
+                f"layers_current_pp_stage={layers_current_pp_stage}, len(dst_k_ptrs)={len(dst_k)}"
+            )
+            return None
+        return [
+            (src_k[layer_id], dst_k[layer_id], item_lens[layer_id])
+            for layer_id in range(layers_current_pp_stage)
+        ] + [
+            (
+                src_v[layer_id],
+                dst_v[layer_id],
+                item_lens[layers_current_pp_stage + layer_id],
+            )
+            for layer_id in range(layers_current_pp_stage)
+        ]
 
     # ------------------------------------------------------------------
     # End layerwise
@@ -2583,12 +2623,9 @@ class CommonKVSender(BaseKVSender):
         )
         self._layerwise_num_layers = 0
         self._layerwise_prefill_kv_indices: Optional[npt.NDArray[np.int32]] = None
-        self._layerwise_dst_kv_indices: Optional[npt.NDArray[np.int32]] = None
-        self._layer_layout_cache: Optional[Tuple[List, List]] = None
-        self._layer_entry_cache: Dict[str, Dict[int, List[Tuple[int, int, int]]]] = {}
+        self._layerwise_index_slice: Optional[slice] = None
         self._pending_layerwise_layers: List[int] = []
         self._layerwise_dispatched_count = 0
-        self._layerwise_send_waited = True
         self._last_dispatched_layer: int = -1
         self._prefill_complete_time: Optional[float] = None
         self._owns_bootstrap_room = True
@@ -2706,182 +2743,112 @@ class CommonKVSender(BaseKVSender):
     def set_layerwise_indices(
         self,
         prefill_kv_indices: npt.NDArray[np.int32],
-        dst_kv_indices: npt.NDArray[np.int32],
+        index_slice: slice,
     ) -> None:
-        """Cache the page indices for the upcoming layerwise forward."""
+        """Cache this chunk's source pages and their destination page range.
+
+        ``index_slice`` is the range the bulk send would use, so the transfer
+        worker slices every peer's ``dst_kv_indices`` itself.
+        """
         self._layerwise_prefill_kv_indices = prefill_kv_indices
-        self._layerwise_dst_kv_indices = dst_kv_indices
+        self._layerwise_index_slice = index_slice
+
+    def clear_layerwise_indices(self) -> None:
+        self._layerwise_prefill_kv_indices = None
+        self._layerwise_index_slice = None
 
     def start_layerwise_send(self, num_layers: int) -> None:
-        """Prepare the manager's transfer stream for the upcoming forward."""
+        """Reset per-forward state; drop to the bulk send if unsupported."""
         if not self._layerwise_enabled:
             return
-        if not hasattr(self.kv_mgr, "build_layerwise_layer_entries"):
-            # This backend has no layerwise entry pairing; keep the bulk send.
+        if not self.kv_mgr.supports_layerwise:
             self._layerwise_enabled = False
             return
+        from sglang.srt.platforms import current_platform
+
         self._layerwise_num_layers = num_layers
-        self._layer_layout_cache = None
-        self._layer_entry_cache = {}
         self._pending_layerwise_layers = []
         self._layerwise_dispatched_count = 0
-        self._layerwise_send_waited = False
         self._last_dispatched_layer = -1
-        self.kv_mgr.init_layerwise()
+        self._layerwise_device = torch.device(
+            current_platform.device_type, self.kv_mgr.kv_args.gpu_id
+        )
 
     def save_kv_layer(self, layer_id: int) -> None:
-        """Submit one layer's KV transfer on the transfer stream.
+        """Queue one layer's KV transfer on the framework's transfer worker.
 
-        1. Record an event on the compute stream (marks KV write complete).
-        2. Submit the RDMA write on the transfer stream with a ``wait_event``
-           dependency — non-blocking for the CPU, the device handles overlap.
-
-        If bootstrap hasn't completed yet (transfer_infos empty), the layer
-        is buffered in ``_pending_layerwise_layers`` and flushed once
-        bootstrap becomes available in a later call or in
-        finalize_layerwise_send.
+        The worker synchronizes the recorded compute event before reading the
+        source KV, so the layer's write lands first while the compute thread
+        moves on to the next layer.
         """
         if not self._layerwise_enabled:
             return
         if self._layerwise_prefill_kv_indices is None:
             return
-        # Guard against duplicate calls for the same layer_id.  MLA models
-        # (e.g. DeepSeek) have two RadixAttention instances per layer
-        # (attn_mqa + attn_mha) sharing one layer_id; the hook in
-        # RadixAttention.forward fires for both, but the KV for that layer
-        # should only be transferred once.
+        # MLA models (e.g. DeepSeek) have two RadixAttention instances per
+        # layer (attn_mqa + attn_mha) sharing one layer_id; the hook fires for
+        # both but the layer's KV must be transferred once.
         if layer_id == self._last_dispatched_layer:
             return
         self._last_dispatched_layer = layer_id
-        mgr = self.kv_mgr
-        transfer_infos = getattr(mgr, "transfer_infos", {})
-        room = self.bootstrap_room
-        room_infos = transfer_infos.get(room)
+        room_infos = self.kv_mgr.transfer_infos.get(self.bootstrap_room)
         if not room_infos:
+            # Bootstrap has not completed; flush once it does.
             self._pending_layerwise_layers.append(layer_id)
             return
+        if not all(
+            self.kv_mgr.layerwise_peer_ok(tinfo)
+            for tinfo in room_infos.values()
+            if not tinfo.is_dummy
+        ):
+            self._layerwise_enabled = False
+            return
         compute_event = self._record_compute_event()
-        if self._pending_layerwise_layers:
-            for pending_id in self._pending_layerwise_layers:
-                self._dispatch_single_layer(
-                    pending_id, mgr, room_infos, compute_event
-                )
-                self._layerwise_dispatched_count += 1
-            self._pending_layerwise_layers = []
-        self._dispatch_single_layer(layer_id, mgr, room_infos, compute_event)
+        for pending_id in self._pending_layerwise_layers + [layer_id]:
+            self._enqueue_layer(pending_id, compute_event)
+        self._pending_layerwise_layers = []
+
+    def _enqueue_layer(self, layer_id: int, compute_event) -> None:
+        self.kv_mgr.add_transfer_request(
+            self.bootstrap_room,
+            self._layerwise_prefill_kv_indices,
+            self._layerwise_index_slice,
+            False,
+            wait_event=compute_event,
+            layer_ids=(layer_id,),
+        )
         self._layerwise_dispatched_count += 1
 
-    def _dispatch_single_layer(
-        self,
-        layer_id: int,
-        mgr: "CommonKVManager",
-        room_infos: dict,
-        compute_event: Optional[object],
-    ) -> None:
-        """Build and submit one layer's RDMA write on the transfer stream.
-
-        The manager maps each layer to its source/destination entries with the
-        same pairing the bulk send uses, so plain MHA (K and V entries per
-        layer) and MLA (one flat entry per layer) share this path.
-        """
-        if self._layer_layout_cache is None:
-            self._layer_layout_cache = group_concurrent_contiguous(
-                self._layerwise_prefill_kv_indices,
-                self._layerwise_dst_kv_indices,
-            )
-        first_layer = mgr.kv_args.prefill_start_layer
-        end_layer = getattr(mgr.kv_args, "prefill_end_layer", None) or (
-            first_layer + self._layerwise_num_layers
-        )
-        for tinfo in list(room_infos.values()):
-            if tinfo.is_dummy:
-                continue
-            session_id = tinfo.mooncake_session_id
-            decode_kv_args = mgr.decode_kv_args_table.get(session_id)
-            if decode_kv_args is None:
-                continue
-            entry_map = self._layer_entry_cache.get(session_id)
-            if entry_map is None:
-                entry_map = mgr.build_layerwise_layer_entries(
-                    first_layer, end_layer, decode_kv_args
-                )
-                if entry_map is None:
-                    # Unsupported layout: disable layerwise and let the bulk
-                    # send transfer every layer instead.
-                    self._layerwise_enabled = False
-                    return
-                self._layer_entry_cache[session_id] = entry_map
-            entries = entry_map.get(layer_id)
-            if not entries:
-                continue
-            blocks: List[Tuple[int, int, int]] = []
-            for src_ptr, dst_ptr, item_len in entries:
-                blocks.extend(
-                    mgr.build_layer_transfer_blocks(
-                        layer_id,
-                        src_ptr,
-                        dst_ptr,
-                        item_len,
-                        precomputed_layout=self._layer_layout_cache,
-                    )
-                )
-            mgr.submit_layerwise_transfer(session_id, blocks, compute_event)
-
-    def wait_compute_on_transfer(self) -> None:
-        """Make the compute stream wait for all queued transfer-stream work.
-
-        No-op if layerwise is disabled or no transfer was submitted."""
-        if not self._layerwise_enabled:
-            return
-        if self._layerwise_dispatched_count == 0 and not self._pending_layerwise_layers:
-            return
-        self.kv_mgr.wait_compute_on_transfer()
+    def record_layerwise_kv_pages(self, num_pages: int) -> None:
+        """Count KV pages sent by the layerwise path for the transfer metric."""
+        self._transfer_num_kv_indices += num_pages
 
     def finalize_layerwise_send(self) -> None:
-        """Prepare for post-forward KV transfer completion.
-
-        If bootstrap completed by end of forward, any layers buffered while
-        it was pending are flushed here.  If bootstrap is still not complete,
-        ``layerwise_kv_fully_dispatched`` returns False, causing the
-        post-forward send path to fall back to a full KV send."""
-        if not self._layerwise_enabled:
+        """Flush layers buffered while bootstrap was pending."""
+        if not self._layerwise_enabled or not self._pending_layerwise_layers:
             return
-        if self._pending_layerwise_layers:
-            mgr = self.kv_mgr
-            transfer_infos = getattr(mgr, "transfer_infos", {})
-            room_infos = transfer_infos.get(self.bootstrap_room)
-            if room_infos:
-                compute_event = self._record_compute_event()
-                for pending_id in self._pending_layerwise_layers:
-                    self._dispatch_single_layer(
-                        pending_id, mgr, room_infos, compute_event
-                    )
-                    self._layerwise_dispatched_count += 1
-                self._pending_layerwise_layers = []
-        self.kv_mgr.finish_layerwise()
+        room_infos = self.kv_mgr.transfer_infos.get(self.bootstrap_room)
+        if not room_infos:
+            return
+        if not all(
+            self.kv_mgr.layerwise_peer_ok(tinfo)
+            for tinfo in room_infos.values()
+            if not tinfo.is_dummy
+        ):
+            self._layerwise_enabled = False
+            return
+        compute_event = self._record_compute_event()
+        for pending_id in self._pending_layerwise_layers:
+            self._enqueue_layer(pending_id, compute_event)
+        self._pending_layerwise_layers = []
 
     def _record_compute_event(self):
-        """Record a device event on the current compute stream so the
-        transfer stream can wait for the KV write to land before issuing
-        RDMA."""
-        dev_mod = torch.get_device_module(self.kv_mgr._layerwise_device)
+        """Record a device event on the current compute stream so the transfer
+        worker waits for the layer's KV write before reading it."""
+        dev_mod = torch.get_device_module(self._layerwise_device)
         event = dev_mod.Event()
         event.record()
         return event
-
-    def wait_layerwise_send_done(self) -> None:
-        """Synchronize the transfer-stream event (deferred from
-        finalize_layerwise_send).
-
-        Called by the scheduler at a single sync point — after PP
-        batchSendRecv, before ``_pp_process_batch_result`` — so all PP
-        ranks wait at the same pipeline stage.  Idempotent within one
-        forward (guarded by ``_layerwise_send_waited``).
-        """
-        if not self._layerwise_enabled or self._layerwise_send_waited:
-            return
-        self._layerwise_send_waited = True
-        self.kv_mgr.wait_layerwise_done()
 
     # ------------------------------------------------------------------
     # End layerwise

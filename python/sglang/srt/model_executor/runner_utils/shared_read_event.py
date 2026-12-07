@@ -7,18 +7,24 @@ import torch
 
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.runtime_context import get_memory
-from sglang.srt.utils import is_cuda
 
 logger = logging.getLogger(__name__)
 
 
 def make_external_event(device_module) -> Optional[torch.cuda.Event]:
-    """Create a persistent external event, e.g., for CUDA graph capture."""
-    if not is_cuda():
-        return None
+    """Create a persistent external event, e.g., for graph capture.
+
+    Tries ``Event(external=True)`` first (CUDA-style); falls back to a
+    regular event on platforms that do not support the external flag.
+    """
     try:
         return device_module.Event(external=True)
     except TypeError:
+        try:
+            return device_module.Event()
+        except Exception:
+            return None
+    except Exception:
         return None
 
 

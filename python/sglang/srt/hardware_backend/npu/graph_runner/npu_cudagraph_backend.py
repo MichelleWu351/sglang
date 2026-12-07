@@ -95,8 +95,9 @@ class NPUCudaGraphBackend(BaseGraphBackend):
 
     @property
     def supports_shared_read_events(self) -> bool:
-        # Preserve the legacy NPUGraphRunner replay behavior.
-        return False
+        # Enable the WAR barrier + read-done fastpath so the scheduler can
+        # hand off shared buffers sooner on NPU, mirroring the CUDA path.
+        return True
 
     @property
     def cache_loc_dtype(self):

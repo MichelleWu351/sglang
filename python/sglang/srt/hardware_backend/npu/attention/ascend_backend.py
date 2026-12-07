@@ -49,7 +49,7 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
     get_sparsity_driven_kv_offload_sparse_context_len,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.base_attn_backend import AttentionBackend, SharedReadEnds
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_cumulative_query_lens,
     dsa_token_shard_key_lens,
@@ -670,6 +670,75 @@ class AscendAttnBackend(AttentionBackend):
     ):
         pass
 
+    # ------------------------------------------------------------------
+    # WAR barrier + prefill read-done fastpath support
+    # ------------------------------------------------------------------
+
+    def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
+        """Override for graph-capture / graph-replay paths.
+
+        After metadata init, AscendAttnBackend kernels read exclusively from
+        self.forward_metadata snapshots (FIA, flash_attn_with_kvcache,
+        flash_attention_qlens, attn_alibi) or from metadata snapshots we
+        added for the native_attn.run_sdpa_forward_extend fallback path.
+        No post-init kernel reads from scheduler-shared ForwardBatch buffers
+        remain, so we can safely hand off read-done events for prefill/EXTEND.
+        """
+        # Decode / target-verify already get IN_REPLAY from the base class.
+        # DSA and CP prefill have complex multi-stage reader patterns — fall
+        # back to coarse wait_stream until audited.
+        if fm.is_decode() or fm.is_target_verify():
+            return SharedReadEnds.IN_REPLAY
+
+        # Context parallel (HiSparse DSA path uses this too) — skip fastpath
+        # to be safe; CP coordinates reads across ranks.
+        if self.attn_cp_size > 1:
+            return SharedReadEnds.UNKNOWN
+
+        # Native SDPA fallback uses metadata snapshots we added, so EXTEND
+        # is now safe too.
+        if fm.is_extend():
+            return SharedReadEnds.PRE_REPLAY
+
+        return SharedReadEnds.UNKNOWN
+
+    def _snapshot_prefill_shared_reads(
+        self, forward_batch: ForwardBatch
+    ) -> SharedReadEnds:
+        """Eager prefill path — snapshot any remaining scheduler-shared state.
+
+        AscendAttnBackend.init_forward_metadata() already copies all needed
+        ForwardBatch fields into self.forward_metadata (seq_lens,
+        extend_seq_lens, req_pool_indices, extend_prefix_lens, encoder_lens,
+        block_tables, etc.), and the native_attn.run_sdpa_forward_extend
+        fallback has been migrated to read from metadata snapshots.
+        No additional snapshot work is needed here; we just decide whether
+        PRE_REPLAY is safe.
+        """
+        fm = forward_batch.forward_mode
+
+        # Guard 1: context parallel — CP has cross-rank reader coordination
+        # that we have not audited for PRE_REPLAY safety.
+        if self.attn_cp_size > 1:
+            return SharedReadEnds.UNKNOWN
+
+        # Guard 2: DeepSeek-DSA prefill CP — multi-stage sparse reader.
+        if forward_batch.attn_cp_metadata is not None:
+            return SharedReadEnds.UNKNOWN
+
+        # Guard 3: speculative draft-extend paths — their readers are laid out
+        # on a different timeline; the base class returns PRE_REPLAY here but
+        # we play conservatively and let the eager runner fall through to the
+        # coarse wait_stream in those edge cases.
+        if fm.is_draft_extend_v2() or fm.is_target_verify():
+            return SharedReadEnds.UNKNOWN
+
+        # All standard prefill/EXTEND paths are safe.
+        if fm.is_extend():
+            return SharedReadEnds.PRE_REPLAY
+
+        return SharedReadEnds.UNKNOWN
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
@@ -794,20 +863,44 @@ class AscendAttnBackend(AttentionBackend):
             )
             return
         if forward_batch.extend_seq_lens is not None:
-            self.forward_metadata.extend_seq_lens = forward_batch.extend_seq_lens
+            # Use clone() instead of a plain reference so that post-init kernel
+            # reads are insulated from the scheduler reusing ForwardBatch storage
+            # once the prefill read-done event fires.
+            self.forward_metadata.extend_seq_lens = (
+                forward_batch.extend_seq_lens.clone()
+            )
             self.forward_metadata.extend_seq_lens_cpu_int = (
                 forward_batch.extend_seq_lens.cpu().int()
             )
         if not dense_mla_dcp_partial:
             if forward_batch.seq_lens is not None:
-                self.forward_metadata.seq_lens = forward_batch.seq_lens.int()
+                # .int() returns the SAME tensor when dtype already matches;
+                # explicitly clone so the native_attn kernel can safely read.
+                self.forward_metadata.seq_lens = forward_batch.seq_lens.int().clone()
             else:
-                self.forward_metadata.seq_lens = forward_batch.seq_lens_cpu.to(
-                    self.device
-                ).int()
+                self.forward_metadata.seq_lens = (
+                    forward_batch.seq_lens_cpu.to(self.device).int().clone()
+                )
 
         if forward_batch.seq_lens_cpu is not None:
             self.forward_metadata.seq_lens_cpu_int = forward_batch.seq_lens_cpu.int()
+
+        # Snapshot additional scheduler-shared buffers that the
+        # native_attn.run_sdpa_forward_extend fallback path consumes
+        # post-metadata-init. FIA, flash_attn_with_kvcache, QFA, and
+        # attn_alibi paths already read from self.forward_metadata exclusively.
+        if forward_batch.forward_mode.is_extend():
+            self.forward_metadata.req_pool_indices = (
+                forward_batch.req_pool_indices.clone()
+            )
+            if forward_batch.extend_prefix_lens is not None:
+                self.forward_metadata.extend_prefix_lens = (
+                    forward_batch.extend_prefix_lens.clone()
+                )
+            if forward_batch.encoder_lens is not None:
+                self.forward_metadata.encoder_lens = (
+                    forward_batch.encoder_lens.clone()
+                )
 
         if (
             not forward_batch.forward_mode.is_draft_extend_v2()
@@ -2972,18 +3065,22 @@ class AscendAttnBackend(AttentionBackend):
                     q_ = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
                     o_ = attn_output.view(-1, layer.tp_q_head_num, layer.v_head_dim)
 
-                    # add forward_batch.encoder_lens and is_cross_attention arguments for cross attention scene
+                    # Read scheduler-shared buffers from metadata snapshots so
+                    # that the native_attn kernel does not race with the
+                    # scheduler reusing ForwardBatch storage for the next forward
+                    # after the prefill read-done event fires.
+                    metadata = self.forward_metadata
                     attn_output = self.native_attn.run_sdpa_forward_extend(
                         q_,
                         o_,
                         k_cache.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
                         v_cache.view(-1, layer.tp_v_head_num, layer.v_head_dim),
                         self.req_to_token_pool.req_to_token,
-                        forward_batch.req_pool_indices,
-                        forward_batch.seq_lens,
-                        forward_batch.extend_prefix_lens,
-                        forward_batch.extend_seq_lens,
-                        forward_batch.encoder_lens,
+                        getattr(metadata, "req_pool_indices", forward_batch.req_pool_indices),
+                        getattr(metadata, "seq_lens", forward_batch.seq_lens),
+                        getattr(metadata, "extend_prefix_lens", forward_batch.extend_prefix_lens),
+                        getattr(metadata, "extend_seq_lens", forward_batch.extend_seq_lens),
+                        getattr(metadata, "encoder_lens", forward_batch.encoder_lens),
                         is_cross_attention=layer.is_cross_attention,
                         scaling=layer.scaling,
                         enable_gqa=use_gqa,
